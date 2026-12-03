@@ -192,6 +192,19 @@ describe('SerializeAddon', () => {
         assert.equal(buffer.scrollTop, 1);
         assert.equal(buffer.scrollBottom, 3);
       });
+
+      it('should leave the cursor where it is when restoring the scroll region', async () => {
+        // DECSTBM moves the cursor home, after the serialized cursor position was restored
+        await writeP(scrollTerminal, '\x1b[2;4rabc\x1b[3;5Hdef');
+        const terminal2 = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
+        await writeP(terminal2, scrollAddon.serialize());
+        assert.equal(terminal2.buffer.active.cursorX, scrollTerminal.buffer.active.cursorX);
+        assert.equal(terminal2.buffer.active.cursorY, scrollTerminal.buffer.active.cursorY);
+        await writeP(scrollTerminal, 'XY');
+        await writeP(terminal2, 'XY');
+        const rows = (t: Terminal): string[] => [0, 1, 2, 3, 4].map(y => t.buffer.active.getLine(y)!.translateToString(true));
+        assert.deepEqual(rows(terminal2), rows(scrollTerminal));
+      });
     });
 
     describe('cursor visibility', () => {
