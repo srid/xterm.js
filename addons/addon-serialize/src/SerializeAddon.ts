@@ -10,7 +10,8 @@ import type { IHTMLSerializeOptions, SerializeAddon as ISerializeApi, ISerialize
 import { IColor } from 'common/Types';
 import { IAttributeData } from 'common/buffer/Types';
 import { DEFAULT_ANSI_COLORS } from 'browser/Types';
-import { UnderlineStyle } from 'common/buffer/Constants';
+import { BgFlags, UnderlineStyle } from 'common/buffer/Constants';
+import type { IOscLinkService } from 'common/services/Services';
 
 function constrain(value: number, low: number, high: number): number {
   return Math.max(low, Math.min(value, high));
@@ -130,6 +131,56 @@ function attributesEquals(cell1: IBufferCell | IAttributeData, cell2: IBufferCel
     && equalFlags(cell1, cell2);
 }
 
+/** The OSC 8 sequence that ends the current hyperlink. */
+const CLOSE_LINK = '\u001b]8;;\u001b\\';
+
+/**
+ * The hyperlink (OSC 8) number a cell or pen carries, 0 for none. The number means something only
+ * inside the terminal that registered it.
+ */
+function linkIdOf(cell: IBufferCell | IAttributeData): number {
+  // HACK: Internal API access, a cell's hyperlink is not exposed in the public API
+  const data = cell as unknown as IAttributeData;
+  return (data.bg & BgFlags.HAS_EXTENDED) ? data.extended.urlId : 0;
+}
+
+/**
+ * Drops the hyperlink from a cell or pen the serializer owns, leaving the attributes the program
+ * set. A linked cell answers `isUnderline()` for its link alone: written as SGR, that underline
+ * would come back as the cell's own.
+ */
+function stripLink(cell: IBufferCell | IAttributeData): void {
+  const data = cell as unknown as IAttributeData;
+  if (linkIdOf(data)) {
+    data.extended = data.extended.clone();
+    data.extended.urlId = 0;
+    data.updateExtended();
+  }
+}
+
+/**
+ * The OSC 8 sequence that opens `linkId`'s hyperlink, or undefined when the terminal holds no
+ * data for that number.
+ */
+function openLinkSequence(links: IOscLinkService, linkId: number): string | undefined {
+  const data = links.getLinkData(linkId);
+  if (!data) {
+    return undefined;
+  }
+  let params = '';
+  if (data.id !== undefined) {
+    // The parser trims the parameters, so an id that ends in whitespace is followed by an empty
+    // parameter to keep it whole
+    params = `id=${data.id}${data.id.trimEnd() === data.id ? '' : ':'}`;
+  }
+  return `\u001b]8;${params};${data.uri}\u001b\\`;
+}
+
+function linkServiceOf(terminal: Terminal): IOscLinkService {
+  // HACK: Internal API access, hyperlink data is not exposed in the public API
+  return (terminal as any)._core._oscLinkService;
+}
+
 class StringSerializeHandler extends BaseSerializeHandler {
   private _rowIndex: number = 0;
   private _allRows: string[] = new Array<string>();
@@ -157,6 +208,23 @@ class StringSerializeHandler extends BaseSerializeHandler {
   private _lastContentCursorRow: number = 0;
   private _lastContentCursorCol: number = 0;
 
+  // the terminal's hyperlink data, keyed by the link numbers its cells carry
+  private readonly _links: IOscLinkService = linkServiceOf(this._terminal);
+  // the hyperlink the output is in, 0 for none; a link number of the serialized terminal
+  private _openLink: number = 0;
+  // characters of link-opening sequences written for the current row
+  private _rowLinkLength: number = 0;
+  // whether the current row ran past the link limit; the rest of it is written without links
+  private _rowLinksExhausted: boolean = false;
+
+  constructor(
+    buffer: IBuffer,
+    terminal: Terminal,
+    private readonly _linkLimit: number | undefined
+  ) {
+    super(buffer, terminal);
+  }
+
   protected _beforeSerialize(rows: number, start: number, end: number): void {
     this._allRows = new Array<string>(rows);
     this._lastContentCursorRow = start;
@@ -168,6 +236,11 @@ class StringSerializeHandler extends BaseSerializeHandler {
   private _thisRowLastSecondChar: IBufferCell = this._buffer.getNullCell();
   private _nextRowFirstChar: IBufferCell = this._buffer.getNullCell();
   protected _rowEnd(row: number, isLastRow: boolean): void {
+    // a link ends at the last content cell; the empty cells after it are not part of it
+    if (this._nullCellCount > 0) {
+      this._setLink(0);
+    }
+
     // if there is colorful empty cell at line end, we must pad it back, or the color block
     // will missing
     if (this._nullCellCount > 0 && !equalBg(this._cursorStyle, this._backgroundCell)) {
@@ -272,10 +345,56 @@ class StringSerializeHandler extends BaseSerializeHandler {
       }
     }
 
+    // a link that goes on at the start of the next row stays open across the row separator
+    if (!this._linkContinues(row, isLastRow, rowSeparator)) {
+      this._setLink(0);
+    }
+
     this._allRows[this._rowIndex] = this._currentRow;
     this._allRowSeparators[this._rowIndex++] = rowSeparator;
     this._currentRow = '';
     this._nullCellCount = 0;
+    this._rowLinkLength = 0;
+    this._rowLinksExhausted = false;
+  }
+
+  private _linkContinues(row: number, isLastRow: boolean, rowSeparator: string): boolean {
+    // the forced wrap writes filler characters, which must not join the link
+    if (!this._openLink || isLastRow || (rowSeparator !== '' && rowSeparator !== '\r\n')) {
+      return false;
+    }
+    const next = this._buffer.getLine(row + 1)?.getCell(0, this._nextRowFirstChar);
+    return next !== undefined && next.getChars() !== '' && linkIdOf(next) === this._openLink;
+  }
+
+  /**
+   * Puts the output in `linkId`'s hyperlink, 0 for none. A link is charged its opening and its
+   * closing sequence to the row it opens in; within a row, a link that would pass the link limit is
+   * not opened, and nor is any after it in that row.
+   */
+  private _setLink(linkId: number): void {
+    if (linkId === this._openLink) {
+      return;
+    }
+    if (this._openLink) {
+      this._currentRow += CLOSE_LINK;
+      this._openLink = 0;
+    }
+    if (!linkId || this._rowLinksExhausted) {
+      return;
+    }
+    const sequence = openLinkSequence(this._links, linkId);
+    if (!sequence) {
+      return;
+    }
+    const cost = sequence.length + CLOSE_LINK.length;
+    if (this._linkLimit !== undefined && this._rowLinkLength + cost > this._linkLimit) {
+      this._rowLinksExhausted = true;
+      return;
+    }
+    this._rowLinkLength += cost;
+    this._currentRow += sequence;
+    this._openLink = linkId;
   }
 
   private _diffStyle(cell: IBufferCell | IAttributeData, oldCell: IBufferCell): number[] {
@@ -360,6 +479,10 @@ class StringSerializeHandler extends BaseSerializeHandler {
     // this cell don't have content
     const isEmptyCell = cell.getChars() === '';
 
+    // the link is written as OSC 8 around the cell's characters, never as part of its style
+    const linkId = isEmptyCell ? 0 : linkIdOf(cell);
+    stripLink(cell);
+
     const sgrSeq = this._diffStyle(cell, this._cursorStyle);
 
     // the empty cell style is only assumed to be changed when background changed, because
@@ -372,6 +495,7 @@ class StringSerializeHandler extends BaseSerializeHandler {
     if (styleChanged) {
       // before update the style, we need to fill empty cell back
       if (this._nullCellCount > 0) {
+        this._setLink(0);
         // use clear right to set background.
         if (!equalBg(this._cursorStyle, this._backgroundCell)) {
           this._currentRow += `\u001b[${this._nullCellCount}X`;
@@ -390,6 +514,7 @@ class StringSerializeHandler extends BaseSerializeHandler {
       const line = this._buffer.getLine(row);
       if (line !== undefined) {
         line.getCell(col, this._cursorStyle);
+        stripLink(this._cursorStyle);
         this._cursorStyleRow = row;
         this._cursorStyleCol = col;
       }
@@ -402,6 +527,7 @@ class StringSerializeHandler extends BaseSerializeHandler {
       this._nullCellCount += cell.getWidth();
     } else {
       if (this._nullCellCount > 0) {
+        this._setLink(0);
         // we can just assume we have same style with previous one here
         // because style change is handled by previous stage
         // use move right when background is empty, use clear right when there is background.
@@ -414,6 +540,7 @@ class StringSerializeHandler extends BaseSerializeHandler {
         this._nullCellCount = 0;
       }
 
+      this._setLink(linkId);
       this._currentRow += cell.getChars();
 
       // update cursor
@@ -474,7 +601,10 @@ class StringSerializeHandler extends BaseSerializeHandler {
     // HACK: Internal API access since it's awkward to expose this in the API and serialize will
     // likely be the only consumer
     const curAttrData: IAttributeData = (this._terminal as any)._core._inputHandler._curAttrData;
-    const sgrSeq = this._diffStyle(curAttrData, this._cursorStyle);
+    // the pen's hyperlink is written once, after everything else (see SerializeAddon.serialize)
+    const pen = curAttrData.clone();
+    stripLink(pen);
+    const sgrSeq = this._diffStyle(pen, this._cursorStyle);
     if (sgrSeq.length > 0) {
       content += `\u001b[${sgrSeq.join(';')}m`;
     }
@@ -490,21 +620,37 @@ export class SerializeAddon implements ITerminalAddon, ISerializeApi {
     this._terminal = terminal;
   }
 
-  private _serializeBufferByScrollback(terminal: Terminal, buffer: IBuffer, scrollback?: number): string {
+  private _serializeBufferByScrollback(terminal: Terminal, buffer: IBuffer, scrollback: number | undefined, linkLimit: number | undefined): string {
     const maxRows = buffer.length;
     const correctRows = (scrollback === undefined) ? maxRows : constrain(scrollback + terminal.rows, 0, maxRows);
     return this._serializeBufferByRange(terminal, buffer, {
       start: maxRows - correctRows,
       end: maxRows - 1
-    }, false);
+    }, false, linkLimit);
   }
 
-  private _serializeBufferByRange(terminal: Terminal, buffer: IBuffer, range: ISerializeRange, excludeFinalCursorPosition: boolean): string {
-    const handler = new StringSerializeHandler(buffer, terminal);
+  private _serializeBufferByRange(terminal: Terminal, buffer: IBuffer, range: ISerializeRange, excludeFinalCursorPosition: boolean, linkLimit: number | undefined): string {
+    const handler = new StringSerializeHandler(buffer, terminal, linkLimit);
     return handler.serialize({
       start: { x: 0,             y: typeof range.start === 'number' ? range.start : range.start.line },
       end:   { x: terminal.cols, y: typeof range.end   === 'number' ? range.end   : range.end.line   }
     }, excludeFinalCursorPosition);
+  }
+
+  /**
+   * Opens the hyperlink the terminal's pen is in, if any, so that output following the serialized
+   * content lands in the link it would land in on this terminal. Written last: nothing written
+   * after it may join the link.
+   */
+  private _serializePenLink(terminal: Terminal, linkLimit: number | undefined): string {
+    // HACK: Internal API access, the pen is not exposed in the public API
+    const curAttrData: IAttributeData = (terminal as any)._core._inputHandler._curAttrData;
+    const linkId = linkIdOf(curAttrData);
+    const sequence = linkId ? openLinkSequence(linkServiceOf(terminal), linkId) : undefined;
+    if (!sequence || (linkLimit !== undefined && sequence.length > linkLimit)) {
+      return '';
+    }
+    return sequence;
   }
 
   private _serializeBufferAsHTML(terminal: Terminal, options: Partial<IHTMLSerializeOptions>): string {
@@ -600,15 +746,17 @@ export class SerializeAddon implements ITerminalAddon, ISerializeApi {
       throw new Error('Cannot use addon until it has been loaded');
     }
 
+    const linkLimit = options?.hyperlinkLimit;
+
     // Normal buffer
     let content = options?.range
-      ? this._serializeBufferByRange(this._terminal, this._terminal.buffer.normal, options.range, true)
-      : this._serializeBufferByScrollback(this._terminal, this._terminal.buffer.normal, options?.scrollback);
+      ? this._serializeBufferByRange(this._terminal, this._terminal.buffer.normal, options.range, true, linkLimit)
+      : this._serializeBufferByScrollback(this._terminal, this._terminal.buffer.normal, options?.scrollback, linkLimit);
 
     // Alternate buffer
     if (!options?.excludeAltBuffer) {
       if (this._terminal.buffer.active.type === 'alternate') {
-        const alternativeScreenContent = this._serializeBufferByScrollback(this._terminal, this._terminal.buffer.alternate, undefined);
+        const alternativeScreenContent = this._serializeBufferByScrollback(this._terminal, this._terminal.buffer.alternate, undefined, linkLimit);
         content += `\u001b[?1049h\u001b[H${alternativeScreenContent}`;
       }
     }
@@ -618,6 +766,8 @@ export class SerializeAddon implements ITerminalAddon, ISerializeApi {
       content += this._serializeModes(this._terminal);
       content += this._serializeScrollRegion(this._terminal);
     }
+
+    content += this._serializePenLink(this._terminal, linkLimit);
 
     return content;
   }

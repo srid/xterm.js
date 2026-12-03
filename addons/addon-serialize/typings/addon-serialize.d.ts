@@ -28,6 +28,9 @@ declare module '@xterm/addon-serialize' {
      * It's recommended that you write the serialized data into a terminal of the same size in which
      * it originated from and then resize it after if needed.
      *
+     * Hyperlinks (OSC 8) are written with their address and `id`, and the output ends in the
+     * hyperlink the terminal's pen is in, if any. A link's own underline is not written as SGR.
+     *
      * @param options Custom options to allow control over what gets serialized.
      */
     public serialize(options?: ISerializeOptions): string;
@@ -70,6 +73,14 @@ declare module '@xterm/addon-serialize' {
      * Whether to exclude the alt buffer from the serialization. False by default.
      */
     excludeAltBuffer?: boolean;
+
+    /**
+     * The most characters of hyperlink (OSC 8) sequences, opening and closing, written for one
+     * buffer row. Once the next link in a row would pass it, the rest of that row is written
+     * without links, and the pen's link is written only if it fits on its own. This bounds the
+     * output a program can cause by printing many links. No limit by default.
+     */
+    hyperlinkLimit?: number;
   }
 
   export interface IHTMLSerializeOptions {
