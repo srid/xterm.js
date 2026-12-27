@@ -597,6 +597,17 @@ describe('SerializeAddon', () => {
         assert.isTrue(addon.serialize({ hyperlinkLimit: 200 }).endsWith(open(address)));
         assert.notInclude(addon.serialize({ hyperlinkLimit: 100 }), '\x1b]8');
       });
+
+      it('writes no link at all with a limit of 0, and no borrowed underline', async () => {
+        const { terminal: t, addon } = source(20, 3);
+        await writeP(t, link('https://example.com', 'the docs') + '\r\n' + open('https://example.com/open') + 'pen');
+        const output = addon.serialize({ hyperlinkLimit: 0 });
+        assert.notInclude(output, '\x1b]8');
+        assert.notMatch(output, /\x1b\[[0-9;:]*m/);
+        const copy = await replay(t, output);
+        assert.equal(copy.buffer.active.getLine(0)!.translateToString(true), 'the docs');
+        assert.isTrue(grid(copy).flat().every(cell => cell.split('|')[1] === ''));
+      });
     });
 
     describe('hostile input', () => {
