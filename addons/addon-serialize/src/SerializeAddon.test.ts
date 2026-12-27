@@ -207,6 +207,46 @@ describe('SerializeAddon', () => {
       });
     });
 
+    describe('origin mode', () => {
+      // Origin mode (DECOM) moves the cursor home when it is set, and a cursor restore (DECRC)
+      // brings back the origin mode it saved, so only the order of what is written can keep
+      // the cursor where the program left it.
+      const rows = (t: Terminal): string[] => [0, 1, 2, 3, 4].map(y => t.buffer.active.getLine(y)!.translateToString(true));
+
+      async function expectRestored(program: string): Promise<void> {
+        const original = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
+        const addon = new SerializeAddon();
+        original.loadAddon(addon);
+        await writeP(original, program);
+        assert.equal(original.modes.originMode, true, 'the program set origin mode');
+        const restored = new Terminal({ cols: 10, rows: 5, allowProposedApi: true });
+        await writeP(restored, addon.serialize());
+        assert.equal(restored.modes.originMode, true);
+        assert.equal(restored.buffer.active.type, original.buffer.active.type);
+        assert.deepEqual(
+          [restored.buffer.active.cursorX, restored.buffer.active.cursorY],
+          [original.buffer.active.cursorX, original.buffer.active.cursorY]
+        );
+        // output that follows, relative and then addressed in origin mode, lands alike
+        const after = 'XY\x1b[1;1HZ\x1b[2;2HW';
+        await writeP(original, after);
+        await writeP(restored, after);
+        assert.deepEqual(rows(restored), rows(original));
+      }
+
+      it('keeps the cursor in a scroll region', () =>
+        expectRestored('\x1b[2;4r\x1b[?6habc\x1b[2;3Hdef'));
+
+      it('keeps the cursor without a scroll region', () =>
+        expectRestored('\x1b[?6habc\x1b[3;5Hdef'));
+
+      it('keeps the cursor on the alternate screen', () =>
+        expectRestored('main\x1b[?1049h\x1b[2;4r\x1b[?6halt\x1b[2;3Hdef'));
+
+      it('keeps a cursor waiting to wrap at the right margin', () =>
+        expectRestored('\x1b[?6h\x1b[2;1H0123456789'));
+    });
+
     describe('cursor visibility', () => {
       it('should serialize hidden cursor', async () => {
         await writeP(terminal, 'hello\x1b[?25l');

@@ -714,7 +714,7 @@ export class SerializeAddon implements ITerminalAddon, ISerializeApi {
     if (modes.applicationKeypadMode) content += '\x1b[?66h';
     if (modes.bracketedPasteMode) content += '\x1b[?2004h';
     if (modes.insertMode) content += '\x1b[4h';
-    if (modes.originMode) content += '\x1b[?6h';
+    // originMode is written before the buffer content, see SerializeAddon.serialize
     if (modes.reverseWraparoundMode) content += '\x1b[?45h';
     if (modes.sendFocusMode) content += '\x1b[?1004h';
     // synchronizedOutputMode doesn't need to be serialized as it's a temporary mode
@@ -749,8 +749,16 @@ export class SerializeAddon implements ITerminalAddon, ISerializeApi {
 
     const linkLimit = options?.hyperlinkLimit;
 
+    // Origin mode (DECOM) moves the cursor home when it is set, so it cannot follow the cursor
+    // position the way the other modes do, and a cursor save and restore (DECSC / DECRC) cannot
+    // carry the position across it either: the restore brings back the origin mode it saved. So
+    // it is set first. The scroll region is still the full screen while the content replays,
+    // which is all origin mode changes, and the scroll region below is set inside a cursor save
+    // and restore that keeps both the position and the mode.
+    let content = !options?.excludeModes && this._terminal.modes.originMode ? '\x1b[?6h' : '';
+
     // Normal buffer
-    let content = options?.range
+    content += options?.range
       ? this._serializeBufferByRange(this._terminal, this._terminal.buffer.normal, options.range, true, linkLimit)
       : this._serializeBufferByScrollback(this._terminal, this._terminal.buffer.normal, options?.scrollback, linkLimit);
 
